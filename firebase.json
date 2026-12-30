@@ -6,6 +6,13 @@
       "**/.*",
       "**/node_modules/**"
     ],
+    "redirects": [
+      {
+        "source": "/download",
+        "destination": "https://github.com/Aravind-jd/YT-Video-Creator/releases/latest/download/app-release.apk",
+        "type": 302
+      }
+    ],
     "rewrites": [
       {
         "source": "**",
