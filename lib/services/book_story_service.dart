@@ -49,23 +49,27 @@ Return ONLY valid JSON matching this schema (no markdown fences):
 }
 ''';
 
-    final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$key',
-    );
+    final uri = Uri.parse('https://generativelanguage.googleapis.com/v1beta/interactions');
 
     final res = await http.post(
       uri,
-      headers: {'Content-Type': 'application/json'},
+      headers: {
+        'x-goog-api-key': key,
+        'Content-Type': 'application/json',
+      },
       body: jsonEncode({
-        'contents': [
+        'model': 'gemini-3.5-flash-lite',
+        'input': [
           {
-            'parts': [
-              {'text': prompt}
-            ]
+            'type': 'user_input',
+            'content': [
+              {'type': 'text', 'text': prompt}
+            ],
           }
         ],
-        'generationConfig': {
-          'responseMimeType': 'application/json',
+        'response_format': {
+          'type': 'text',
+          'mime_type': 'application/json',
         },
       }),
     );
@@ -75,7 +79,18 @@ Return ONLY valid JSON matching this schema (no markdown fences):
     }
 
     final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-    final rawText = decoded['candidates']?[0]?['content']?['parts']?[0]?['text']?.toString() ?? '';
+    final steps = (decoded['steps'] as List?) ?? [];
+    var rawText = '';
+    for (final step in steps) {
+      if (step is Map && step['type'] == 'model_output') {
+        final content = (step['content'] as List?) ?? [];
+        for (final item in content) {
+          if (item is Map && item['type'] == 'text' && item['text'] != null) {
+            rawText = item['text'].toString();
+          }
+        }
+      }
+    }
     if (rawText.isEmpty) {
       throw Exception('Gemini returned an empty script.');
     }
@@ -111,7 +126,7 @@ Return ONLY valid JSON matching this schema (no markdown fences):
     );
   }
 
-  // — DOWNLOAD ROYALTY-FREE STOCK CLIP FROM PEXELS —
+  // — FETCH STOCK CLIP (PEXELS IF KEY PROVIDED, ELSE ZERO-KEY FALLBACK) —
   Future<String> fetchPexelsClip({
     required String query,
     required String pexelsApiKey,
@@ -119,35 +134,6 @@ Return ONLY valid JSON matching this schema (no markdown fences):
   }) async {
     if (kIsWeb) {
       throw UnsupportedError('Stock clip downloading and FFmpeg assembly require Android, iOS, or Desktop.');
-    }
-
-    final key = pexelsApiKey.trim();
-    if (key.isEmpty) {
-      throw Exception('Please enter your Pexels API Key to fetch stock video clips.');
-    }
-
-    final uri = Uri.parse(
-      'https://api.pexels.com/videos/search?query=${Uri.encodeComponent(query)}&orientation=landscape&per_page=3',
-    );
-    final res = await http.get(uri, headers: {'Authorization': key});
-    if (res.statusCode != 200) {
-      throw Exception('Pexels API error (${res.statusCode}): ${res.body}');
-    }
-
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
-    final videos = (data['videos'] as List?) ?? [];
-    if (videos.isEmpty) {
-      throw Exception('No stock video found on Pexels for "$query".');
-    }
-
-    final files = (videos.first['video_files'] as List?) ?? [];
-    final hd = files.firstWhere(
-      (f) => (f['quality'] == 'hd' || (f['width'] as num? ?? 0) >= 1280),
-      orElse: () => files.first,
-    );
-    final downloadUrl = hd['link']?.toString() ?? '';
-    if (downloadUrl.isEmpty) {
-      throw Exception('No downloadable video link returned by Pexels.');
     }
 
     final docsDir = await getApplicationDocumentsDirectory();
@@ -158,11 +144,47 @@ Return ONLY valid JSON matching this schema (no markdown fences):
       dir.path,
       'scene_${chapterIndex}_${DateTime.now().millisecondsSinceEpoch}.mp4',
     );
-    final videoRes = await http.get(Uri.parse(downloadUrl));
-    if (videoRes.statusCode != 200) {
-      throw Exception('Failed to download stock clip (${videoRes.statusCode}).');
+
+    final key = pexelsApiKey.trim();
+    if (key.isNotEmpty) {
+      final uri = Uri.parse(
+        'https://api.pexels.com/videos/search?query=${Uri.encodeComponent(query)}&orientation=landscape&per_page=3',
+      );
+      final res = await http.get(uri, headers: {'Authorization': key});
+      if (res.statusCode != 200) {
+        throw Exception('Pexels API error (${res.statusCode}): ${res.body}');
+      }
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final videos = (data['videos'] as List?) ?? [];
+      if (videos.isNotEmpty) {
+        final files = (videos.first['video_files'] as List?) ?? [];
+        final hd = files.firstWhere(
+          (f) => (f['quality'] == 'hd' || (f['width'] as num? ?? 0) >= 1280),
+          orElse: () => files.first,
+        );
+        final downloadUrl = hd['link']?.toString() ?? '';
+        if (downloadUrl.isNotEmpty) {
+          final videoRes = await http.get(Uri.parse(downloadUrl));
+          if (videoRes.statusCode == 200) {
+            await File(outPath).writeAsBytes(videoRes.bodyBytes);
+            return outPath;
+          }
+        }
+      }
     }
-    await File(outPath).writeAsBytes(videoRes.bodyBytes);
+
+    // Zero-key fallback: generate a sleek 5s 1280x720 dark-cinematic animated loop via FFmpeg
+    final colors = ['0x0D1B2A', '0x1B1438', '0x1F1024', '0x0F2922', '0x241610'];
+    final bg = colors[(chapterIndex - 1) % colors.length];
+    final genCmd =
+        '-y -f lavfi -i "color=c=$bg:s=1280x720:r=30:d=5,geq=lum=\'lum(X,Y)+12*sin(2*PI*T/5+X/180)\'" '
+        '-c:v libx264 -preset ultrafast -pix_fmt yuv420p "$outPath"';
+    final session = await FFmpegKit.execute(genCmd);
+    final rc = await session.getReturnCode();
+    if (!ReturnCode.isSuccess(rc)) {
+      throw Exception('Failed to generate fallback background clip for chapter $chapterIndex.');
+    }
     return outPath;
   }
 

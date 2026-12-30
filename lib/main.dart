@@ -617,12 +617,12 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text('Pexels API Key (Clips)', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const Text('Pexels Key (Optional)', style: TextStyle(fontSize: 12, color: Colors.white70)),
                               const SizedBox(height: 4),
                               TextField(
                                 controller: _pexelsKeyCtrl,
                                 obscureText: true,
-                                decoration: const InputDecoration(hintText: 'Pexels key...', isDense: true),
+                                decoration: const InputDecoration(hintText: 'Leave blank for auto visuals', isDense: true),
                               ),
                             ],
                           ),
