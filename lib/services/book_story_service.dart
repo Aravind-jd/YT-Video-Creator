@@ -166,6 +166,85 @@ Return ONLY valid JSON matching this schema (no markdown fences):
     return outPath;
   }
 
+  // — SYNTHESIZE CHAPTER VOICEOVER (GEMINI 3.8 FLASH TTS) —
+  Future<String?> generateChapterVoiceover({
+    required String narration,
+    required String geminiApiKey,
+    required int chapterIndex,
+  }) async {
+    if (kIsWeb || narration.trim().isEmpty) return null;
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) return null;
+
+    final uri = Uri.parse('https://generativelanguage.googleapis.com/v1beta/interactions');
+    final res = await http.post(
+      uri,
+      headers: {
+        'x-goog-api-key': key,
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode({
+        'model': 'gemini-3.8-flash-tts',
+        'input': [
+          {
+            'type': 'user_input',
+            'content': [
+              {
+                'type': 'text',
+                'text': narration,
+                'annotations': [
+                  {
+                    'type': 'speech_metadata',
+                    'style': 'engaging documentary narrator',
+                  }
+                ],
+              }
+            ],
+          }
+        ],
+        'response_format': {'type': 'audio'},
+        'generation_config': {
+          'speech_config': [
+            {'voice': 'Kore'}
+          ],
+        },
+      }),
+    );
+
+    if (res.statusCode != 200) {
+      throw Exception('Gemini TTS error (${res.statusCode}): ${res.body}');
+    }
+
+    final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+    final steps = (decoded['steps'] as List?) ?? [];
+    String? base64Audio;
+    for (final step in steps) {
+      if (step is Map && step['type'] == 'model_output') {
+        final content = (step['content'] as List?) ?? [];
+        for (final item in content) {
+          if (item is Map && item['type'] == 'audio' && item['data'] != null) {
+            base64Audio = item['data'].toString();
+          }
+        }
+      }
+    }
+
+    if (base64Audio == null || base64Audio.isEmpty) {
+      throw Exception('Gemini TTS returned no audio data for chapter $chapterIndex.');
+    }
+
+    final docsDir = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(docsDir.path, 'book_audio'));
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+
+    final wavPath = p.join(
+      dir.path,
+      'voice_ch_${chapterIndex}_${DateTime.now().millisecondsSinceEpoch}.wav',
+    );
+    await File(wavPath).writeAsBytes(base64Decode(base64Audio));
+    return wavPath;
+  }
+
   // — ASSEMBLE 20-25 MIN 16:9 CHAPTER VIDEO WITH FFMPEG —
   Future<String> renderBookVideo({
     required BookVideoPlan plan,
@@ -205,10 +284,16 @@ Return ONLY valid JSON matching this schema (no markdown fences):
                 "box=1:boxcolor=black@0.55:boxborderw=10:x=(w-text_w)/2:y=h-90[v]"
             : '[0:v]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1[v]';
 
-        // Loop stock clip to fill the full chapter duration cleanly
-        final cmd = '-y -stream_loop -1 -i "$clipPath" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 '
-            '-t ${scene.durationSec} -filter_complex "$filter" -map "[v]" -map 1:a '
-            '-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k "$segPath"';
+        // Loop stock clip and mux real TTS voiceover audio (or silent fallback)
+        final audioPath = scene.localAudioPath;
+        final hasTts = audioPath != null && File(audioPath).existsSync();
+        final cmd = hasTts
+            ? '-y -stream_loop -1 -i "$clipPath" -i "$audioPath" '
+                '-filter_complex "$filter" -map "[v]" -map 1:a -shortest '
+                '-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k "$segPath"'
+            : '-y -stream_loop -1 -i "$clipPath" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 '
+                '-t ${scene.durationSec} -filter_complex "$filter" -map "[v]" -map 1:a '
+                '-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k "$segPath"';
 
         final session = await FFmpegKit.execute(cmd);
         final rc = await session.getReturnCode();

@@ -70,8 +70,12 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
   final TextEditingController _topicCtrl = TextEditingController();
   final TextEditingController _bookTitleCtrl = TextEditingController();
   final TextEditingController _bookAuthorCtrl = TextEditingController();
-  final TextEditingController _geminiKeyCtrl = TextEditingController();
-  final TextEditingController _pexelsKeyCtrl = TextEditingController();
+  final TextEditingController _geminiKeyCtrl = TextEditingController(
+    text: const String.fromEnvironment('GEMINI_API_KEY'),
+  );
+  final TextEditingController _pexelsKeyCtrl = TextEditingController(
+    text: const String.fromEnvironment('PEXELS_API_KEY'),
+  );
 
   // — GENERATION OPTIONS & STATE —
   InputMode _inputMode = InputMode.youtube;
@@ -188,7 +192,15 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
               pexelsApiKey: _pexelsKeyCtrl.text,
               chapterIndex: c.chapterNumber,
             );
-            scenesWithClips.add(c.copyWith(localClipPath: clipPath));
+            if (mounted) {
+              setState(() => _statusText = 'Synthesizing voiceover ${i + 1}/${plan.chapters.length}...');
+            }
+            final audioPath = await _bookService.generateChapterVoiceover(
+              narration: c.narration,
+              geminiApiKey: _geminiKeyCtrl.text,
+              chapterIndex: c.chapterNumber,
+            );
+            scenesWithClips.add(c.copyWith(localClipPath: clipPath, localAudioPath: audioPath));
           }
 
           outPath = await _bookService.renderBookVideo(
