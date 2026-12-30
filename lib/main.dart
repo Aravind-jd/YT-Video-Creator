@@ -2,7 +2,9 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import 'models/book_models.dart';
 import 'models/short_models.dart';
+import 'services/book_story_service.dart';
 import 'services/clip_engine_service.dart';
 import 'services/database_service.dart';
 import 'services/seo_service.dart';
@@ -54,20 +56,29 @@ class ShortsHomeScreen extends StatefulWidget {
   State<ShortsHomeScreen> createState() => _ShortsHomeScreenState();
 }
 
+enum InputMode { youtube, file, book }
+
 // — SERVICES & CONTROLLERS —
 class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
   final DatabaseService _db = DatabaseService();
   final YouTubeService _yt = YouTubeService();
   final ClipEngineService _clipper = ClipEngineService();
   final SeoService _seo = SeoService();
+  final BookStoryService _bookService = BookStoryService();
 
   final TextEditingController _urlsCtrl = TextEditingController();
   final TextEditingController _topicCtrl = TextEditingController();
+  final TextEditingController _bookTitleCtrl = TextEditingController();
+  final TextEditingController _bookAuthorCtrl = TextEditingController();
+  final TextEditingController _geminiKeyCtrl = TextEditingController();
+  final TextEditingController _pexelsKeyCtrl = TextEditingController();
 
   // — GENERATION OPTIONS & STATE —
-  bool _useFileMode = false;
+  InputMode _inputMode = InputMode.youtube;
   PlatformFile? _selectedFile;
   int _targetDuration = 38;
+  int _bookMinutes = 22;
+  String _bookStyle = 'Storytelling Summary';
   int _maxClips = 5;
   String _framingMode = 'blur_fit';
   bool _addProgressBar = true;
@@ -89,6 +100,10 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
   void dispose() {
     _urlsCtrl.dispose();
     _topicCtrl.dispose();
+    _bookTitleCtrl.dispose();
+    _bookAuthorCtrl.dispose();
+    _geminiKeyCtrl.dispose();
+    _pexelsKeyCtrl.dispose();
     super.dispose();
   }
 
@@ -130,11 +145,94 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
       final targetTotal = _maxClips.clamp(1, quota.remaining);
       final customTopic = _topicCtrl.text.trim();
 
+      // — BOOK-TO-VIDEO PIPELINE (20-25 MIN) —
+      if (_inputMode == InputMode.book) {
+        final bookTitle = _bookTitleCtrl.text.trim();
+        if (bookTitle.isEmpty) {
+          throw Exception('Please enter a Book Name.');
+        }
+
+        if (mounted) {
+          setState(() => _statusText = 'Generating $_bookMinutes-min script for "$bookTitle"...');
+        }
+        final plan = await _bookService.generateBookScript(
+          bookTitle: bookTitle,
+          author: _bookAuthorCtrl.text.trim(),
+          style: _bookStyle,
+          targetMinutes: _bookMinutes,
+          geminiApiKey: _geminiKeyCtrl.text,
+        );
+
+        final chapterDesc = _bookService.buildChapterDescription(plan);
+        final seo = await _seo.generateTrendyMetadata(
+          sourceTitle: '$bookTitle (${plan.targetMinutes}-Min Full Story & Breakdown)',
+          sourceDescription: chapterDesc,
+          transcriptSnippet: plan.chapters.map((c) => c.narration).take(2).join(' '),
+          clipIndex: 1,
+          durationSec: plan.totalDurationSec,
+          customTopic: customTopic.isNotEmpty ? customTopic : 'book summary',
+        );
+        seo.title = '$bookTitle — Full ${plan.targetMinutes}-Minute Story & Breakdown';
+        seo.description = '$chapterDesc\n\n${seo.hashtags.where((h) => !h.toLowerCase().contains('short')).join(' ')}';
+
+        var outPath = '';
+        if (!kIsWeb) {
+          final scenesWithClips = <BookChapterScene>[];
+          for (var i = 0; i < plan.chapters.length; i++) {
+            final c = plan.chapters[i];
+            if (mounted) {
+              setState(() => _statusText = 'Fetching stock clip ${i + 1}/${plan.chapters.length} (${c.visualQuery})...');
+            }
+            final clipPath = await _bookService.fetchPexelsClip(
+              query: c.visualQuery,
+              pexelsApiKey: _pexelsKeyCtrl.text,
+              chapterIndex: c.chapterNumber,
+            );
+            scenesWithClips.add(c.copyWith(localClipPath: clipPath));
+          }
+
+          outPath = await _bookService.renderBookVideo(
+            plan: plan,
+            scenesWithClips: scenesWithClips,
+            burnSubtitles: _burnCaptions,
+            onStatus: (s) {
+              if (mounted) setState(() => _statusText = s);
+            },
+          );
+        }
+
+        final bookItem = GeneratedShort(
+          id: 'book_${DateTime.now().millisecondsSinceEpoch}',
+          indexLabel: '1',
+          start: 0,
+          end: plan.totalDurationSec.toDouble(),
+          duration: plan.totalDurationSec,
+          score: 96,
+          reason: kIsWeb
+              ? '20–25m Book Script & Chapters Ready (Run on Android/Desktop to render MP4)'
+              : '${plan.targetMinutes}m Book Video Rendered (${plan.chapters.length} chapters)',
+          filePath: outPath,
+          fileName: '${bookTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}_${plan.targetMinutes}m.mp4',
+          seo: seo,
+        );
+
+        await _db.saveShort(bookItem, sourceTitle: bookTitle);
+        final updatedQuota = await _db.recordGenerated(1);
+        final all = await _db.getSavedShorts();
+        if (mounted) {
+          setState(() {
+            _quota = updatedQuota;
+            _shorts = all;
+          });
+        }
+        return;
+      }
+
       // — WEB FALLBACK (SEO METADATA ONLY) —
       if (kIsWeb) {
         // Pure Flutter Web cannot run native FFmpegKit binaries inside a browser sandbox;
         // generate SEO & metadata preview or guide user to Android/iOS build for native FFmpeg slicing.
-        final title = _useFileMode
+        final title = _inputMode == InputMode.file
             ? (_selectedFile?.name ?? 'Uploaded Video')
             : (_urlsCtrl.text.trim().split(RegExp(r'[\r\n,]+')).first);
         if (title.isEmpty) throw Exception('Please provide a YouTube link or video file.');
@@ -178,7 +276,7 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
         List<SubtitleCue> subs,
       })>[];
 
-      if (_useFileMode) {
+      if (_inputMode == InputMode.file) {
         if (_selectedFile?.path == null) {
           throw Exception('Please select a local video file.');
         }
@@ -391,24 +489,29 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SegmentedButton<bool>(
+                  SegmentedButton<InputMode>(
                     segments: const [
                       ButtonSegment(
-                        value: false,
+                        value: InputMode.youtube,
                         icon: Icon(Icons.link, size: 16),
-                        label: Text('YouTube Links (Batch)'),
+                        label: Text('YouTube Links'),
                       ),
                       ButtonSegment(
-                        value: true,
+                        value: InputMode.file,
                         icon: Icon(Icons.upload_file, size: 16),
                         label: Text('Video File'),
                       ),
+                      ButtonSegment(
+                        value: InputMode.book,
+                        icon: Icon(Icons.menu_book_rounded, size: 16),
+                        label: Text('Book Video (20–25m)'),
+                      ),
                     ],
-                    selected: {_useFileMode},
-                    onSelectionChanged: (s) => setState(() => _useFileMode = s.first),
+                    selected: {_inputMode},
+                    onSelectionChanged: (s) => setState(() => _inputMode = s.first),
                   ),
                   const SizedBox(height: 18),
-                  if (!_useFileMode) ...[
+                  if (_inputMode == InputMode.youtube) ...[
                     const Text(
                       'YouTube Video Link(s) — one per line for batching',
                       style: TextStyle(fontSize: 12, color: Colors.white70),
@@ -422,7 +525,7 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
                         isDense: true,
                       ),
                     ),
-                  ] else
+                  ] else if (_inputMode == InputMode.file)
                     Row(
                       children: [
                         ElevatedButton.icon(
@@ -439,10 +542,136 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
                           ),
                         ),
                       ],
+                    )
+                  else ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Book Name', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const SizedBox(height: 4),
+                              TextField(
+                                controller: _bookTitleCtrl,
+                                decoration: const InputDecoration(
+                                  hintText: 'e.g. Atomic Habits, The Alchemist',
+                                  isDense: true,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          flex: 2,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Author (Optional)', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const SizedBox(height: 4),
+                              TextField(
+                                controller: _bookAuthorCtrl,
+                                decoration: const InputDecoration(
+                                  hintText: 'e.g. James Clear',
+                                  isDense: true,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Gemini API Key (Script)', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const SizedBox(height: 4),
+                              TextField(
+                                controller: _geminiKeyCtrl,
+                                obscureText: true,
+                                decoration: const InputDecoration(hintText: 'AIza...', isDense: true),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Pexels API Key (Clips)', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const SizedBox(height: 4),
+                              TextField(
+                                controller: _pexelsKeyCtrl,
+                                obscureText: true,
+                                decoration: const InputDecoration(hintText: 'Pexels key...', isDense: true),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 18),
 
-                  Row(
+                  if (_inputMode == InputMode.book)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Book Video Length: ${_bookMinutes}m (20–25 min)',
+                                style: const TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              Slider(
+                                value: _bookMinutes.toDouble(),
+                                min: 20,
+                                max: 25,
+                                divisions: 5,
+                                activeColor: const Color(0xFFFF0050),
+                                label: '${_bookMinutes}m',
+                                onChanged: (v) => setState(() => _bookMinutes = v.round()),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        SizedBox(
+                          width: 180,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Narration Style', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                              const SizedBox(height: 4),
+                              DropdownButtonFormField<String>(
+                                isExpanded: true,
+                                initialValue: _bookStyle,
+                                decoration: const InputDecoration(isDense: true),
+                                items: const [
+                                  DropdownMenuItem(value: 'Storytelling Summary', child: Text('Storytelling')),
+                                  DropdownMenuItem(value: 'Chapter-by-Chapter', child: Text('Chapter-by-Chapter')),
+                                  DropdownMenuItem(value: 'Key Lessons & Takeaways', child: Text('Key Lessons')),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) setState(() => _bookStyle = v);
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
                       Expanded(
@@ -581,7 +810,11 @@ class _ShortsHomeScreenState extends State<ShortsHomeScreen> {
                             )
                           : const Icon(Icons.bolt, size: 18),
                       label: Text(
-                        _loading ? _statusText : 'Generate 30–45s Shorts & Trending SEO',
+                        _loading
+                            ? _statusText
+                            : (_inputMode == InputMode.book
+                                ? 'Generate $_bookMinutes-Min Book Video & SEO'
+                                : 'Generate 30–45s Shorts & Trending SEO'),
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ),
