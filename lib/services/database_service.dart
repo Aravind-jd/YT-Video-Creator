@@ -187,12 +187,38 @@ class DatabaseService {
     }).toList();
   }
 
-  Future<void> updateShortSeo(String id, String title, String description, String tagsCsv) async {
+  Future<void> updateShortSeo(
+    String id,
+    String title,
+    String description,
+    String tagsCsv, {
+    String? filePath,
+  }) async {
     final db = await _getDb();
-    if (db == null) return;
+    if (db == null) {
+      final idx = _webShorts.indexWhere((s) => s.id == id);
+      if (idx != -1) {
+        _webShorts[idx].seo.title = title;
+        _webShorts[idx].seo.description = description;
+        _webShorts[idx].seo.tags = tagsCsv
+            .split(',')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+      }
+      return;
+    }
+    final values = <String, Object?>{
+      'title': title,
+      'description': description,
+      'tags': tagsCsv,
+    };
+    if (filePath != null && filePath.isNotEmpty) {
+      values['file_path'] = filePath;
+    }
     await db.update(
       'generated_shorts',
-      {'title': title, 'description': description, 'tags': tagsCsv},
+      values,
       where: 'id = ?',
       whereArgs: [id],
     );
